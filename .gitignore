@@ -1,0 +1,28 @@
+# Virtual environment and Python caches
+.venv/
+__pycache__/
+*.pyc
+
+# Local development record (must never be committed)
+NOTE.md
+
+# Supplied instances and solution files (must never be committed)
+*.vrp
+*.sol
+
+# Local run outputs / logs
+logs/
+*.log
+results/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Secrets
+.streamlit/secrets.toml
+.env
+
+# Instructor-provided project documents (kept local, not published)
+PROBLEM_STATEMENT.md
+MANDATORY_PROJECT_REQUIREMENTS.md
