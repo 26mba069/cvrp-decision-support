@@ -21,6 +21,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from map_views import map3d_figure, navigation_figure
+
 from solver import (
     DEFAULT_SEED,
     DEFAULT_TIME_LIMIT,
@@ -494,9 +496,41 @@ with tab_map:
         src = st.selectbox("Plan to display", list(opts), key="map_src")
         res, rinst, rzones, rspeed, rsvc = opts[src]
         focus = st.multiselect("Focus on vehicle(s) (empty = all)", [d["vehicle"] for d in res.route_details], key="focus")
-        view = st.radio("View", ["🚚 Live vehicle movement (animated)", "Static route network", "Stop-by-stop replay"],
+        view = st.radio("View", ["🚚 Live vehicle movement (animated)", "🧭 Navigation view (single vehicle)",
+                                 "🌐 3D map", "Static route network", "Stop-by-stop replay"],
                         horizontal=True, key="map_view")
-        if view.startswith("🚚"):
+        vehicle_ids = [d["vehicle"] for d in res.route_details]
+        if view.startswith("🧭"):
+            c = st.columns([1.2, 1, 1, 1.4])
+            veh = c[0].selectbox("Vehicle", vehicle_ids, index=vehicle_ids.index(focus[0]) if focus else 0,
+                                 format_func=lambda v: f"Vehicle {v} · {len(res.routes[v - 1])} stops",
+                                 key="nav_vehicle")
+            pace = c[1].select_slider("Playback speed", ["Slow", "Normal", "Fast"], value="Normal", key="nav_pace")
+            others = c[2].toggle("Show other routes", value=True, key="nav_others")
+            c[3].caption(f"Clock uses speed {rspeed:g} units/h and {rsvc:g} min service per stop.")
+            st.plotly_chart(navigation_figure(rinst, res, int(veh), rspeed, rsvc, n_frames=140,
+                                              frame_ms={"Slow": 160, "Normal": 80, "Fast": 35}[pace],
+                                              show_others=others),
+                            use_container_width=True, key="navmap", theme=None)
+            st.caption("Press ▶ Drive. The cyan arrow is the selected vehicle; the cyan line is the part already "
+                       "driven, the white line is still ahead. Rings mark the depot (start and return); numbered "
+                       "circles are the stops in visiting order (hover for demand and ETA). Dim blue lines are the "
+                       "other vehicles' routes.")
+        elif view.startswith("🌐"):
+            c = st.columns([1.6, 1.2, 1.2])
+            hmode = c[0].radio("Height shows", ["Demand (flat routes)", "Load on board", "Clock (time)"],
+                               horizontal=True, key="m3_mode")
+            veh = c[1].selectbox("Highlight vehicle", ["All vehicles"] + vehicle_ids,
+                                 index=(1 + vehicle_ids.index(focus[0])) if focus else 0, key="m3_vehicle")
+            c[2].caption("Drag to rotate · scroll to zoom · right-drag to pan. Select one vehicle to animate it.")
+            fig3 = map3d_figure(rinst, res, rspeed, rsvc,
+                                {"Demand (flat routes)": "flat", "Load on board": "load", "Clock (time)": "time"}[hmode],
+                                None if veh == "All vehicles" else int(veh), palette=PALETTE)
+            st.plotly_chart(fig3, use_container_width=True, key="map3d", theme=None)
+            st.caption("Pillars stand on each customer (height = demand). 'Load on board' lifts each route by the "
+                       "goods still in the truck, so every route starts high at the depot and steps down at each "
+                       "delivery. 'Clock' lifts each stop by its arrival time.")
+        elif view.startswith("🚚"):
             c = st.columns(3)
             pace = c[0].select_slider("Playback speed", ["Slow", "Normal", "Fast"], value="Normal", key="pace")
             frames = c[1].select_slider("Smoothness (frames)", [60, 90, 120, 180], value=120, key="nframes")

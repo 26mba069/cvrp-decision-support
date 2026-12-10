@@ -11,6 +11,8 @@ A Streamlit application and command-line tool that plan delivery routes for one 
 - **Convergence curve:** how the best distance improved over the 30-second run.
 - **Fleet diagnostics:** a utilisation chart and a sortable table per vehicle (stops, distance, load, spare capacity, utilisation, visit sequence `1 -> … -> 1`), with `.sol`, `.csv` and `.json` downloads.
 - **Live vehicle movement:** an animated map where each 🚚 drives its route on a shared clock and pauses at each customer for the service time. Customers change colour once they have been served. You can choose playback speed and smoothness, and drag a slider to any moment.
+- **Navigation view (single vehicle):** a dark navigation-console map for one chosen vehicle. A glowing route shows the part already driven and the part still ahead, a heading arrow moves along it, and stops are numbered (hover for demand and ETA). A live heading shows the clock, stops done, distance driven and remaining.
+- **3D map:** a tilted 3D map you can rotate and zoom. Customers stand as pillars (height = demand). Route height can show the load still on board or the clock, and a single vehicle can be highlighted and animated.
 - **What-if scenario studio.** Results are never mixed with the benchmark. Each scenario can set:
   - **Answer speed:** Quick (5 s), Balanced (15 s), Thorough (30 s) or a custom optimisation time.
   - **Fleet, capacity and demand:** number of vehicles available, and capacity or demand changed by a percentage.
