@@ -192,27 +192,168 @@ def parse_vrp_file(path: str | Path) -> CVRPInstance:
     return parse_vrp(Path(path).read_bytes())
 
 
-def scenario_instance(inst: CVRPInstance, capacity_pct: float = 0.0, demand_pct: float = 0.0) -> CVRPInstance:
+def scenario_instance(
+    inst: CVRPInstance,
+    capacity_pct: float = 0.0,
+    demand_pct: float = 0.0,
+    exclude_ids=(),
+) -> CVRPInstance:
     """Return a *new* instance for a what-if scenario (the benchmark instance is untouched).
 
     capacity_pct / demand_pct are percentage changes (e.g. -20 means 20 % lower).
     Capacity is rounded down, scaled demands are rounded up (conservative, stays integer).
+    exclude_ids: customer node IDs that cannot / need not be served in this scenario
+    (e.g. inside a closed zone, postponed orders). The depot can never be excluded.
     """
+    excl = {int(x) for x in exclude_ids}
+    if inst.depot_id in excl:
+        raise ValueError("The depot cannot be excluded.")
+    keep = [k for k, nid in enumerate(inst.node_ids) if nid not in excl]
     cap = int(math.floor(inst.capacity * (1.0 + capacity_pct / 100.0) + 1e-9))
     factor = 1.0 + demand_pct / 100.0
-    dem = [0] + [int(math.ceil(d * factor - 1e-9)) for d in inst.demands[1:]]
+    dem = [0] + [int(math.ceil(inst.demands[k] * factor - 1e-9)) for k in keep[1:]]
+    tag = f"cap{capacity_pct:+.0f}% dem{demand_pct:+.0f}%" + (f" excl{inst.n_nodes - len(keep)}" if excl else "")
     return CVRPInstance(
-        name=f"{inst.name} [scenario cap{capacity_pct:+.0f}% dem{demand_pct:+.0f}%]",
-        node_ids=list(inst.node_ids),
-        coords=inst.coords.copy(),
+        name=f"{inst.name} [scenario {tag}]",
+        node_ids=[inst.node_ids[k] for k in keep],
+        coords=inst.coords[keep].copy(),
         demands=dem,
         capacity=max(cap, 1),
         depot_id=inst.depot_id,
         edge_weight_type=inst.edge_weight_type,
         problem_type=inst.problem_type,
-        dimension=inst.dimension,
+        dimension=len(keep),
         comment=inst.comment,
     )
+
+
+# --------------------------------------------------------------------------------------
+# Disruption zones (scenario only): circular areas that are closed or slow
+# --------------------------------------------------------------------------------------
+#
+# A zone is a dict {"name", "x", "y", "radius", "kind": "closed" | "slow", "factor"}.
+# * closed: vehicles may not drive through the disc. An edge whose straight segment
+#   crosses the disc is replaced by the shortest path around it (tangent-arc-tangent),
+#   and customers inside a closed disc cannot be served (they are excluded beforehand).
+# * slow:   the part of an edge inside the disc costs `factor` times its length
+#   (congestion, event, partial lane closure).
+# Travel cost of an edge = floor(straight length + sum of zone extras + 0.5).
+# Zones are applied independently (overlapping closed zones are an approximation).
+
+
+def _norm_zones(zones):
+    out = []
+    for z in zones or []:
+        r = float(z.get("radius", 0) or 0)
+        if r <= 0:
+            continue
+        kind = str(z.get("kind", "closed")).lower()
+        kind = "slow" if kind.startswith("slow") else "closed"
+        out.append({"name": str(z.get("name", "") or ""), "x": float(z["x"]), "y": float(z["y"]), "radius": r,
+                    "kind": kind, "factor": max(1.0, float(z.get("factor", 1.0) or 1.0))})
+    return out
+
+
+def customers_in_closed_zones(inst: CVRPInstance, zones) -> list[int]:
+    """Customer node IDs lying strictly inside a closed zone."""
+    out = []
+    for z in _norm_zones(zones):
+        if z["kind"] != "closed":
+            continue
+        for k in range(1, inst.n_nodes):
+            if math.hypot(inst.coords[k, 0] - z["x"], inst.coords[k, 1] - z["y"]) < z["radius"]:
+                out.append(inst.node_ids[k])
+    return sorted(set(out))
+
+
+def depot_in_closed_zone(inst: CVRPInstance, zones) -> bool:
+    return any(
+        z["kind"] == "closed" and math.hypot(inst.coords[0, 0] - z["x"], inst.coords[0, 1] - z["y"]) < z["radius"]
+        for z in _norm_zones(zones)
+    )
+
+
+def zone_edge_extra(a, b, zones) -> float:
+    """Scalar extra travel length of segment a-b caused by the zones (independent re-implementation
+    used by the auditor; the solver uses the vectorised version below)."""
+    ax, ay = a
+    bx, by = b
+    dx, dy = bx - ax, by - ay
+    L2 = dx * dx + dy * dy
+    if L2 <= 0:
+        return 0.0
+    L = math.sqrt(L2)
+    extra = 0.0
+    for z in _norm_zones(zones):
+        cx, cy, r = z["x"], z["y"], z["radius"]
+        mx, my = ax - cx, ay - cy
+        bq = 2 * (mx * dx + my * dy)
+        cq = mx * mx + my * my - r * r
+        disc = bq * bq - 4 * L2 * cq
+        if disc <= 0:
+            continue
+        sq = math.sqrt(disc)
+        t1 = max(0.0, min(1.0, (-bq - sq) / (2 * L2)))
+        t2 = max(0.0, min(1.0, (-bq + sq) / (2 * L2)))
+        chord = max(0.0, t2 - t1) * L
+        if chord <= 1e-9:
+            continue
+        if z["kind"] == "slow":
+            extra += chord * (z["factor"] - 1.0)
+        else:
+            da = math.hypot(mx, my)
+            db = math.hypot(bx - cx, by - cy)
+            ta = math.sqrt(max(da * da - r * r, 0.0))
+            tb = math.sqrt(max(db * db - r * r, 0.0))
+            al_a = math.acos(max(-1.0, min(1.0, r / da))) if da > 0 else 0.0
+            al_b = math.acos(max(-1.0, min(1.0, r / db))) if db > 0 else 0.0
+            cos_t = (mx * (bx - cx) + my * (by - cy)) / (da * db) if da > 0 and db > 0 else 1.0
+            theta = math.acos(max(-1.0, min(1.0, cos_t)))
+            detour = ta + tb + r * max(0.0, theta - al_a - al_b)
+            extra += max(0.0, detour - L)
+    return extra
+
+
+def travel_edge(a, b, zones) -> int:
+    """Scenario travel distance of one edge (equals EUC_2D when there are no zones)."""
+    return int(math.floor(math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) + zone_edge_extra(a, b, zones) + 0.5))
+
+
+def build_travel_matrix(coords: np.ndarray, zones) -> np.ndarray:
+    """Vectorised scenario travel matrix (int64). Without zones it equals build_distance_matrix."""
+    zones = _norm_zones(zones)
+    diff = coords[None, :, :] - coords[:, None, :]  # AB vectors: B - A
+    L2 = (diff * diff).sum(axis=2)
+    L = np.sqrt(L2)
+    extra = np.zeros_like(L)
+    safeL2 = np.where(L2 > 0, L2, 1.0)
+    for z in zones:
+        C = np.array([z["x"], z["y"]])
+        r = z["radius"]
+        m = coords - C  # A - C, shape (n, 2)
+        bq = 2 * (m[:, None, :] * diff).sum(axis=2)
+        cq = ((m * m).sum(axis=1) - r * r)[:, None]
+        disc = bq * bq - 4 * L2 * cq
+        ok = (disc > 0) & (L2 > 0)
+        sq = np.sqrt(np.where(ok, disc, 0.0))
+        t1 = np.clip((-bq - sq) / (2 * safeL2), 0.0, 1.0)
+        t2 = np.clip((-bq + sq) / (2 * safeL2), 0.0, 1.0)
+        chord = np.where(ok, np.maximum(t2 - t1, 0.0) * L, 0.0)
+        hit = chord > 1e-9
+        if z["kind"] == "slow":
+            extra += np.where(hit, chord * (z["factor"] - 1.0), 0.0)
+        else:
+            d = np.sqrt((m * m).sum(axis=1))
+            dsafe = np.where(d > 0, d, 1.0)
+            t = np.sqrt(np.maximum(d * d - r * r, 0.0))
+            al = np.where(d > 0, np.arccos(np.clip(r / dsafe, -1.0, 1.0)), 0.0)
+            cos_t = (m @ m.T) / np.outer(dsafe, dsafe)
+            theta = np.arccos(np.clip(cos_t, -1.0, 1.0))
+            detour = t[:, None] + t[None, :] + r * np.maximum(theta - al[:, None] - al[None, :], 0.0)
+            extra += np.where(hit, np.maximum(detour - L, 0.0), 0.0)
+    T = np.floor(L + extra + 0.5).astype(np.int64)
+    np.fill_diagonal(T, 0)
+    return T
 
 
 # --------------------------------------------------------------------------------------
@@ -255,11 +396,19 @@ class SolverConfig:
     max_vehicles: Optional[int] = None
     max_route_distance: Optional[int] = None
     vehicle_cost_weight: float = 0.0  # added to objective per vehicle (distance units)
+    zones: list = field(default_factory=list)  # closed / slow disruption zones (see above)
+    # route-duration limit, expressed in distance-equivalent units:
+    # travel distance + service_dist * stops <= max_route_duration
+    # (the app converts hours with the vehicle speed: units = hours * speed)
+    max_route_duration: Optional[float] = None
+    service_dist: float = 0.0  # service time per stop, in distance-equivalent units
 
     def is_benchmark(self) -> bool:
         return (
             self.max_vehicles is None
             and not self.max_route_distance
+            and not self.max_route_duration
+            and not self.zones
             and self.vehicle_cost_weight == 0.0
             and abs(self.time_limit - DEFAULT_TIME_LIMIT) < 1e-9
             and self.seed == DEFAULT_SEED
@@ -287,6 +436,9 @@ class SolveResult:
     config: dict
     depot_id: int
     timed_out_initial_ls: bool = False
+    # scenario-only extras (equal to total_distance / empty in benchmark mode)
+    travel_distance: Optional[int] = None  # distance actually driven incl. zone detours
+    excluded_customers: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -392,7 +544,7 @@ def _intra_opt(rt, D):
             while j < m - 1:
                 c = p[j]
                 e = p[j + 1]
-                if Da[c] + Db[e] - dab - D[c][e] < 0:
+                if Da[c] + Db[e] - dab - D[c][e] < -1e-9:
                     p[i + 1 : j + 1] = p[i + 1 : j + 1][::-1]
                     improved = True
                     b = p[i + 1]
@@ -409,8 +561,8 @@ def _intra_opt(rt, D):
                 nxt = p[i + L]
                 gain = D[prv][s0] + D[sL][nxt] - D[prv][nxt]
                 moved = False
-                if gain > 0:
-                    best = 0
+                if gain > 1e-9:
+                    best = 1e-9
                     bj = -1
                     brev = False
                     Ds0 = D[s0]
@@ -553,19 +705,38 @@ class _Engine:
         self.rng = random.Random(cfg.seed)
         self.progress_cb = progress_cb
         # ---- preprocessing inside the timer ----
+        if cfg.max_route_duration and cfg.max_route_distance:
+            raise ValueError("Use either a route-distance limit or a route-duration limit, not both.")
         Dnp = build_distance_matrix(inst.coords)
+        self.Dnp = Dnp
         self.n = n = inst.n_nodes
-        self.D = Dnp.tolist()
+        # scenario travel matrix (zone detours); identical to Dnp when there are no zones
+        self.T = build_travel_matrix(inst.coords, cfg.zones) if cfg.zones else Dnp
+        self.service_const = 0.0
+        if cfg.max_route_duration and cfg.service_dist > 0:
+            # each customer's service time is split over its two incident edges, so that
+            # route cost = travel + service * stops; the total only shifts by a constant
+            s = np.full(n, cfg.service_dist / 2.0)
+            s[0] = 0.0
+            Dopt = self.T + s[:, None] + s[None, :]
+            np.fill_diagonal(Dopt, 0.0)
+            self.service_const = cfg.service_dist * (n - 1)
+        else:
+            Dopt = self.T
+        self.D = Dopt.tolist()
         self.q = list(inst.demands)
         self.Q = inst.capacity
         K = max(1, min(cfg.n_neighbors, n - 2))
-        cust = Dnp[1:, 1:].astype(np.float64)
+        cust = Dopt[1:, 1:].astype(np.float64)
         np.fill_diagonal(cust, np.inf)
         order = np.argsort(cust, axis=1, kind="stable")[:, :K] + 1
         self.knn = [[]] + order.tolist()
         nn = [self.D[c][self.knn[c][0]] for c in range(1, n)] if n > 2 else [1]
         self.mean_nn = max(1.0, float(np.mean(nn)))
-        self.cap = int(cfg.max_route_distance) if cfg.max_route_distance else 0
+        if cfg.max_route_duration:
+            self.cap = float(cfg.max_route_duration) + 1e-6
+        else:
+            self.cap = int(cfg.max_route_distance) if cfg.max_route_distance else 0
         self.fleet = int(cfg.max_vehicles) if cfg.max_vehicles else 0
         self.w = float(cfg.vehicle_cost_weight)
         self.history: list[dict] = []
@@ -924,7 +1095,7 @@ class _Engine:
         self.history.append(
             {
                 "elapsed_sec": round(now, 4),
-                "distance": int(st.total()),
+                "distance": int(round(st.total() - self.service_const)),
                 "vehicles": st.n_routes(),
                 "feasible": viol == 0,
                 "source": source,
@@ -1023,7 +1194,7 @@ class _Engine:
                 if now - last_cb > 0.5:
                     last_cb = now
                     try:
-                        self.progress_cb(now, cfg.time_limit, int(best.total()), best.n_routes())
+                        self.progress_cb(now, cfg.time_limit, int(round(best.total() - self.service_const)), best.n_routes())
                     except Exception:  # never let UI callbacks break the search
                         pass
         return best, construction
@@ -1040,11 +1211,20 @@ def validate_solution(
     max_vehicles: Optional[int] = None,
     max_route_distance: Optional[int] = None,
     claimed_distance: Optional[int] = None,
+    zones=None,
+    max_route_duration: Optional[float] = None,
+    service_dist: float = 0.0,
+    claimed_travel: Optional[int] = None,
 ) -> dict:
     """Check a solution (routes of original node IDs, depot omitted or included at the ends)
     against the raw parsed data. Distances are recomputed edge by edge with math.sqrt.
+
+    Scenario extras: with `zones`, the driven travel distance (incl. detours) is recomputed
+    with the scalar zone geometry; route-distance caps apply to that travel distance;
+    route-duration limits check travel + service_dist * stops.
     """
     errors: list[str] = []
+    zones = _norm_zones(zones)
     id_index = {nid: k for k, nid in enumerate(inst.node_ids)}
     coord = {nid: (float(inst.coords[k, 0]), float(inst.coords[k, 1])) for nid, k in id_index.items()}
     demand = {nid: int(inst.demands[k]) for nid, k in id_index.items()}
@@ -1053,6 +1233,8 @@ def validate_solution(
     seen: dict[int, int] = {}
     route_loads: list[int] = []
     route_dists: list[int] = []
+    route_travel: list[int] = []
+    route_stops: list[int] = []
     unknown: list[int] = []
     depot_inside = 0
     for ridx, rt in enumerate(routes, 1):
@@ -1064,9 +1246,13 @@ def validate_solution(
         if not seq:
             route_loads.append(0)
             route_dists.append(0)
+            route_travel.append(0)
+            route_stops.append(0)
             continue
         load = 0
         dist = 0
+        trav = 0
+        stops = 0
         prev = depot
         for nid in seq:
             if nid not in id_index:
@@ -1077,15 +1263,24 @@ def validate_solution(
                 continue
             seen[nid] = seen.get(nid, 0) + 1
             load += demand[nid]
+            stops += 1
             dist += euc2d(coord[prev], coord[nid])
+            trav += travel_edge(coord[prev], coord[nid], zones) if zones else euc2d(coord[prev], coord[nid])
             prev = nid
         dist += euc2d(coord[prev], coord[depot])  # closing depot leg
+        trav += travel_edge(coord[prev], coord[depot], zones) if zones else euc2d(coord[prev], coord[depot])
         route_loads.append(load)
         route_dists.append(dist)
+        route_travel.append(trav)
+        route_stops.append(stops)
         if load > inst.capacity:
             errors.append(f"Route {ridx}: load {load} exceeds capacity {inst.capacity}.")
-        if max_route_distance and dist > max_route_distance:
-            errors.append(f"Route {ridx}: distance {dist} exceeds route-distance cap {max_route_distance}.")
+        if max_route_distance and trav > max_route_distance:
+            errors.append(f"Route {ridx}: distance {trav} exceeds route-distance cap {max_route_distance}.")
+        if max_route_duration and trav + service_dist * stops > max_route_duration + 1e-6:
+            errors.append(
+                f"Route {ridx}: duration-equivalent {trav + service_dist * stops:.1f} exceeds limit {max_route_duration:.1f}."
+            )
     if unknown:
         errors.append(f"Unknown node IDs in routes: {sorted(set(unknown))[:10]}.")
     if depot_inside:
@@ -1100,8 +1295,11 @@ def validate_solution(
     if max_vehicles and used > max_vehicles:
         errors.append(f"{used} vehicles used, exceeds fleet cap {max_vehicles}.")
     total = int(sum(route_dists))
+    travel_total = int(sum(route_travel))
     if claimed_distance is not None and int(claimed_distance) != total:
         errors.append(f"Claimed distance {claimed_distance} differs from recomputed {total}.")
+    if claimed_travel is not None and int(claimed_travel) != travel_total:
+        errors.append(f"Claimed travel distance {claimed_travel} differs from recomputed {travel_total}.")
     checks = {
         "all_node_ids_known": not unknown,
         "routes_start_end_at_depot": depot_inside == 0,
@@ -1112,15 +1310,23 @@ def validate_solution(
     if max_vehicles:
         checks["fleet_cap_respected"] = used <= max_vehicles
     if max_route_distance:
-        checks["route_distance_cap_respected"] = all(d <= max_route_distance for d in route_dists)
+        checks["route_distance_cap_respected"] = all(d <= max_route_distance for d in route_travel)
+    if max_route_duration:
+        checks["route_duration_limit_respected"] = all(
+            t + service_dist * s <= max_route_duration + 1e-6 for t, s in zip(route_travel, route_stops)
+        )
+    if zones:
+        checks["travel_distance_with_detours_matches"] = claimed_travel is None or int(claimed_travel) == travel_total
     return {
         "feasible": not errors,
         "errors": errors,
         "checks": checks,
         "total_distance": total,
+        "travel_distance": travel_total,
         "vehicles_used": used,
         "route_loads": route_loads,
         "route_distances": route_dists,
+        "route_travel_distances": route_travel,
         "customers_expected": len(customers),
         "customers_visited": len(seen),
     }
@@ -1131,12 +1337,26 @@ def validate_solution(
 # --------------------------------------------------------------------------------------
 
 
+def _sum_edges(M: np.ndarray, routes_idx) -> int:
+    tot = 0
+    for rt in routes_idx:
+        if rt:
+            seq = [0] + list(rt) + [0]
+            tot += int(M[seq[:-1], seq[1:]].sum())
+    return tot
+
+
 def solve(
     inst: CVRPInstance,
     config: Optional[SolverConfig] = None,
     progress_callback: Optional[Callable[[float, float, int, int], None]] = None,
+    excluded_customers=(),
 ) -> SolveResult:
-    """Run one fresh optimisation. Timer starts before the distance matrix is built."""
+    """Run one fresh optimisation. Timer starts before the distance matrix is built.
+
+    `excluded_customers` is informational only (IDs removed from a scenario instance before
+    solving); it is copied into the result so the UI/CLI can report them.
+    """
     cfg = config or SolverConfig()
     t0 = time.monotonic()
     eng = _Engine(inst, cfg, t0, progress_callback)
@@ -1145,26 +1365,42 @@ def solve(
     elapsed = time.monotonic() - t0
     # ------------------------- post-run (not optimisation) -------------------------
     ids = inst.node_ids
-    routes_ids = [[ids[c] for c in rt] for rt in best.routes if rt]
-    total = int(best.total())
+    live = [rt for rt in best.routes if rt]
+    routes_ids = [[ids[c] for c in rt] for rt in live]
+    total = _sum_edges(eng.Dnp, live)  # straight-line integer EUC_2D total, from the solver's matrix
+    travel = _sum_edges(eng.T, live) if cfg.zones else total
     validation = validate_solution(
-        inst, routes_ids, cfg.max_vehicles, cfg.max_route_distance, claimed_distance=total
+        inst,
+        routes_ids,
+        cfg.max_vehicles,
+        cfg.max_route_distance,
+        claimed_distance=total,
+        zones=cfg.zones,
+        max_route_duration=cfg.max_route_duration,
+        service_dist=cfg.service_dist,
+        claimed_travel=travel if cfg.zones else None,
     )
     details = []
     for k, rt in enumerate(routes_ids):
         ld = validation["route_loads"][k]
+        trav = validation["route_travel_distances"][k]
+        ok = ld <= inst.capacity
+        if cfg.max_route_distance:
+            ok = ok and trav <= cfg.max_route_distance
+        if cfg.max_route_duration:
+            ok = ok and trav + cfg.service_dist * len(rt) <= cfg.max_route_duration + 1e-6
         details.append(
             {
                 "vehicle": k + 1,
                 "stops": len(rt),
                 "distance": validation["route_distances"][k],
+                "travel_distance": trav,
                 "load": ld,
                 "capacity": inst.capacity,
                 "slack": inst.capacity - ld,
                 "utilization_pct": round(100.0 * ld / inst.capacity, 2),
                 "sequence": [inst.depot_id] + rt + [inst.depot_id],
-                "feasible": ld <= inst.capacity
-                and (not cfg.max_route_distance or validation["route_distances"][k] <= cfg.max_route_distance),
+                "feasible": ok,
             }
         )
     return SolveResult(
@@ -1187,4 +1423,6 @@ def solve(
         config=asdict(cfg),
         depot_id=inst.depot_id,
         timed_out_initial_ls=eng.timed_out_ls and eng.iterations == 0,
+        travel_distance=validation["travel_distance"],
+        excluded_customers=sorted(int(x) for x in excluded_customers),
     )

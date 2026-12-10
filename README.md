@@ -10,7 +10,14 @@ A Streamlit application and command-line tool that plan delivery routes for one 
 - **Interactive route map:** zoomable, colour-coded routes that can be switched on and off, hover details for each stop (node, demand, running load), a filter to show selected vehicles only, and an animated step-by-step replay.
 - **Convergence curve:** how the best distance improved over the 30-second run.
 - **Fleet diagnostics:** a utilisation chart and a sortable table per vehicle (stops, distance, load, spare capacity, utilisation, visit sequence `1 -> … -> 1`), with `.sol`, `.csv` and `.json` downloads.
-- **What-if scenario studio:** change vehicle capacity or customer demand by a percentage, cap the fleet size or route distance, and set a fixed cost per vehicle plus a cost per distance unit. Results appear side by side with the benchmark and never replace it.
+- **Live vehicle movement:** an animated map where each 🚚 drives its route on a shared clock and pauses at each customer for the service time. Customers change colour once they have been served. You can choose playback speed and smoothness, and drag a slider to any moment.
+- **What-if scenario studio.** Results are never mixed with the benchmark. Each scenario can set:
+  - **Answer speed:** Quick (5 s), Balanced (15 s), Thorough (30 s) or a custom optimisation time.
+  - **Fleet, capacity and demand:** number of vehicles available, and capacity or demand changed by a percentage.
+  - **Delivery speed and route limits:** vehicle speed and service time per stop, plus either a maximum shift length in hours or a maximum route distance.
+  - **Disruptions:** circular **closed zones** (road works, government renovation, events). Vehicles drive around the circle, and customers inside it are not served. **Slow zones** (congestion, markets, functions) make travel inside the circle take *factor* times longer. Individual customers can also be marked unavailable or postponed.
+  - **Cost objective:** a fixed cost per vehicle plus a cost per distance unit, optionally included in the optimisation.
+- **Compare plans:** up to 8 scenarios side by side with the benchmark. Shows distance, distance actually driven, vehicles, utilisation, vehicle hours and cost, with the change from the benchmark, charts and a CSV download.
 
 ## Method (summary)
 
